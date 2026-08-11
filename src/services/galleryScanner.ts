@@ -87,11 +87,21 @@ async function hashViaThumbnail(
       const thumb = await VideoThumbnails.getThumbnailAsync(filePath, { time: 1000, quality: 0.5 });
       thumbUri = thumb.uri;
     } else {
-      const resized = await manipulateAsync(filePath, [{ resize: { width: 256 } }], {
-        compress: 0.8,
-        format: SaveFormat.JPEG,
-      });
-      thumbUri = resized.uri;
+      try {
+        const resized = await manipulateAsync(filePath, [{ resize: { width: 256 } }], {
+          compress: 0.8,
+          format: SaveFormat.JPEG,
+        });
+        thumbUri = resized.uri;
+      } catch {
+        // Android BitmapFactory can't load this file (unusual PNG — transparent,
+        // 32-bit RGBA, indexed color, etc.). Skia has its own decoder and can
+        // often handle what BitmapFactory rejects — decode at full res directly.
+        const analysis = await decodeAndAnalyze(filePath);
+        return analysis
+          ? { dHash: analysis.dHash, blurScore: analysis.blurScore, meanLuminance: analysis.meanLuminance }
+          : { dHash: null, blurScore: null, meanLuminance: null };
+      }
     }
 
     const analysis = await decodeAndAnalyze(thumbUri);
@@ -107,6 +117,11 @@ async function hashViaThumbnail(
  * a usable file path, stat its size, and hash it via a thumbnail/keyframe.
  * Pulled out of scanDevice so it can be run concurrently across a worker
  * pool instead of one asset at a time. */
+export async function processSingleAsset(asset: MediaLibrary.Asset): Promise<MediaInfo | null> {
+  const result = await processAsset(asset);
+  return result.hashFailed ? null : result.info;
+}
+
 async function processAsset(asset: MediaLibrary.Asset): Promise<ProcessResult> {
   // `asset.uri` is already a usable `file://` path on Android — use it
   // directly and avoid getAssetInfoAsync there entirely. That call pulls
@@ -189,7 +204,7 @@ async function processAsset(asset: MediaLibrary.Asset): Promise<ProcessResult> {
  */
 export async function scanDevice(
   onProgress: (done: number, total: number) => void,
-  concurrency = 4,
+  concurrency = 6,
 ): Promise<GalleryScanResult> {
   const discoveryStart = Date.now();
   const assets = await listAllAssets();
@@ -218,7 +233,7 @@ export async function scanDevice(
 
       let result: ProcessResult;
       try {
-        result = await withTimeout(processAsset(asset), 20_000, `processAsset ${asset.id}`);
+        result = await withTimeout(processAsset(asset), 15_000, `processAsset ${asset.id}`);
       } catch (err) {
         console.warn(`[galleryScanner] ${asset.id} (${asset.filename}) timed out or crashed, skipping:`, err);
         result = {

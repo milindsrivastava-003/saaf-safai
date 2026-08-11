@@ -98,6 +98,7 @@ function ScanningView() {
   const progressDone = useScanStore((s) => s.progressDone);
   const progressTotal = useScanStore((s) => s.progressTotal);
   const pct = progressTotal === 0 ? 0 : progressDone / progressTotal;
+  const isGrouping = progressTotal > 0 && progressDone >= progressTotal;
 
   return (
     <View style={styles.center}>
@@ -106,7 +107,14 @@ function ScanningView() {
           {progressDone} <Text style={styles.ringOf}>/{progressTotal || '—'}</Text>
         </Text>
       </CircularProgress>
-      <Text style={styles.tag}>INDEXING</Text>
+      <Text style={styles.tag}>{isGrouping ? 'GROUPING' : 'INDEXING'}</Text>
+      {!isGrouping && progressDone > 0 && progressDone < progressTotal && (
+        <Text style={styles.firstScanHint}>
+          {progressTotal > 5000 && progressDone < progressTotal * 0.1
+            ? 'First scan takes 20–30 min. Later scans are seconds.'
+            : null}
+        </Text>
+      )}
     </View>
   );
 }
@@ -136,10 +144,20 @@ function DoneView({ navigation }: { navigation: Props['navigation'] }) {
           <MaterialIcons name="content-copy" size={14} color={theme.color.mist} />
           <Text style={styles.chipText}>{groups.length}</Text>
         </View>
-        <View style={styles.chip} accessibilityLabel={`${blurryOutsideGroups.length} blurry photos`}>
-          <MaterialIcons name="blur-on" size={14} color={theme.color.mist} />
+        <Pressable
+          style={styles.chip}
+          accessibilityRole="button"
+          accessibilityLabel={`${blurryOutsideGroups.length} blurry photos, tap to review`}
+          disabled={blurryOutsideGroups.length === 0}
+          onPress={() => navigation.navigate('Blurry')}
+        >
+          <MaterialIcons
+            name="blur-on"
+            size={14}
+            color={blurryOutsideGroups.length > 0 ? theme.color.reclaim : theme.color.mist}
+          />
           <Text style={styles.chipText}>{blurryOutsideGroups.length}</Text>
-        </View>
+        </Pressable>
       </View>
 
       {hashFailureCount > 0 && (
@@ -181,6 +199,7 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   ringOf: { color: theme.color.mistDim },
+  firstScanHint: { fontSize: 11, color: theme.color.mist, marginTop: 12, textAlign: 'center', paddingHorizontal: 24 },
   gaugeHero: {
     fontFamily: theme.font.mono,
     fontSize: 36,

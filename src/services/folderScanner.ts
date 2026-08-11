@@ -226,7 +226,7 @@ export async function scanFolder(
 
       let result: ProcessResult;
       try {
-        result = await withTimeout(processFile(fileUris[i]), 20_000, `processFile ${fileUris[i]}`);
+        result = await withTimeout(processFile(fileUris[i]), 15_000, `processFile ${fileUris[i]}`);
       } catch (err) {
         console.warn(`[folderScanner] ${fileUris[i]} timed out or crashed, skipping:`, err);
         result = { info: null, hashFailed: true, cacheHit: false };

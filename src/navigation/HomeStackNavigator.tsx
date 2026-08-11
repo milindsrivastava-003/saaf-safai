@@ -5,6 +5,7 @@ import { ReviewScreen } from '../screens/ReviewScreen';
 import { SummaryScreen } from '../screens/SummaryScreen';
 import { MetricsScreen } from '../screens/MetricsScreen';
 import { JunkScreen } from '../screens/JunkScreen';
+import { BlurryScreen } from '../screens/BlurryScreen';
 import { theme } from '../theme';
 
 const Stack = createNativeStackNavigator<HomeStackParamList>();
@@ -25,6 +26,7 @@ export function HomeStackNavigator() {
       <Stack.Screen name="Summary" component={SummaryScreen} options={{ title: 'Cleanup complete' }} />
       <Stack.Screen name="Metrics" component={MetricsScreen} options={{ title: 'Performance' }} />
       <Stack.Screen name="Junk" component={JunkScreen} options={{ title: 'Junk files' }} />
+      <Stack.Screen name="Blurry" component={BlurryScreen} options={{ title: 'Blurry photos' }} />
     </Stack.Navigator>
   );
 }

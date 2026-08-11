@@ -6,6 +6,7 @@ export type HomeStackParamList = {
   Summary: undefined;
   Metrics: undefined;
   Junk: undefined;
+  Blurry: undefined;
 };
 
 export type RootTabParamList = {

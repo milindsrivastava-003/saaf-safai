@@ -1,4 +1,5 @@
 import { Skia, ColorType, AlphaType } from '@shopify/react-native-skia';
+import * as FileSystem from 'expo-file-system/legacy';
 import { analyzeGrayscaleImage, toGrayscale, type ImageAnalysis } from './hashMath';
 
 export type { ImageAnalysis } from './hashMath';
@@ -10,34 +11,49 @@ export interface DecodedImageAnalysis extends ImageAnalysis {
 }
 
 /**
- * Decodes an image (local file URI) and runs the same dHash/blur/luminance
- * analysis as the Flutter version. This is the one piece of the hashing
- * pipeline that genuinely needs native code (Skia) and therefore can't run
- * in plain Jest — the actual math it delegates to (hashMath.ts) is unit
- * tested directly instead.
- *
- * Note: hash *values* will differ from the old Flutter build's (different
- * underlying JPEG/PNG decoder), but duplicate-detection *behavior* is the
- * same algorithm: identical images -> identical hash, near-duplicates ->
- * low Hamming distance.
- *
- * Every failure path logs *why* it failed (console.warn/error) — these
- * show up in the Metro terminal / `adb logcat`, not in the app UI itself.
- * If dHash silently ends up null for every photo, duplicate grouping will
- * find nothing, which looks like "matching isn't working" with no visible
- * cause unless these logs are checked.
+ * Tries every available method to get a Skia image object from a URI:
+ * 1. Skia.Data.fromURI  (fast path — direct file load)
+ * 2. FileSystem base64  (fallback — some PNGs/unusual formats that Skia's URI
+ *    loader rejects can still be decoded when fed as raw bytes)
+ * Returns null only if both paths fail.
+ */
+async function loadSkiaImage(uri: string) {
+  // --- path 1: Skia URI loader ---
+  try {
+    const data = await Skia.Data.fromURI(uri);
+    if (data) {
+      const img = Skia.Image.MakeImageFromEncoded(data);
+      if (img) return img;
+    }
+  } catch {}
+
+  // --- path 2: raw bytes via FileSystem ---
+  try {
+    const filePath = uri.startsWith('file://') ? uri.slice(7) : uri;
+    const b64 = await FileSystem.readAsStringAsync(filePath, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+    const raw = atob(b64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const skData = Skia.Data.fromBytes(bytes);
+    const img = Skia.Image.MakeImageFromEncoded(skData);
+    if (img) return img;
+  } catch {}
+
+  return null;
+}
+
+/**
+ * Decodes an image (local file URI) and runs dHash/blur/luminance analysis.
+ * Tries two separate decode paths so unusual PNGs, HEIC edge-cases, and
+ * files that Skia's URI loader fumbles still have a chance to be hashed.
  */
 export async function decodeAndAnalyze(uri: string): Promise<DecodedImageAnalysis | null> {
   try {
-    const data = await Skia.Data.fromURI(uri);
-    if (!data) {
-      console.warn(`[hashing] Skia.Data.fromURI returned null for ${uri}`);
-      return null;
-    }
-
-    const image = Skia.Image.MakeImageFromEncoded(data);
+    const image = await loadSkiaImage(uri);
     if (!image) {
-      console.warn(`[hashing] MakeImageFromEncoded failed to decode ${uri}`);
+      console.warn(`[hashing] could not decode ${uri} (both load paths failed)`);
       return null;
     }
 
@@ -63,7 +79,7 @@ export async function decodeAndAnalyze(uri: string): Promise<DecodedImageAnalysi
     }
     if (pixels.length < width * height * 4) {
       console.warn(
-        `[hashing] readPixels returned a short buffer for ${uri}: got ${pixels.length}, expected ${width * height * 4}`,
+        `[hashing] readPixels short buffer for ${uri}: got ${pixels.length}, expected ${width * height * 4}`,
       );
       return null;
     }

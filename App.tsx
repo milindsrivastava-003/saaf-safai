@@ -5,7 +5,9 @@ import { NavigationContainer, DarkTheme } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { MaterialIcons } from '@expo/vector-icons';
 import * as Notifications from 'expo-notifications';
+import * as MediaLibrary from 'expo-media-library/legacy';
 import type { RootTabParamList } from './src/navigation/types';
+import { useScanStore } from './src/state/scanStore';
 import { HomeStackNavigator } from './src/navigation/HomeStackNavigator';
 import { StorageScreen } from './src/screens/StorageScreen';
 import { registerForegroundService } from './src/services/backgroundScan';
@@ -37,6 +39,17 @@ Notifications.setNotificationHandler({
 export default function App() {
   useEffect(() => {
     registerForegroundService();
+  }, []);
+
+  useEffect(() => {
+    const sub = MediaLibrary.addListener((event) => {
+      if (!event.hasIncrementalChanges || !event.insertedAssets?.length) return;
+      const { addNewAsset } = useScanStore.getState();
+      for (const asset of event.insertedAssets) {
+        void addNewAsset(asset);
+      }
+    });
+    return () => sub.remove();
   }, []);
 
   return (

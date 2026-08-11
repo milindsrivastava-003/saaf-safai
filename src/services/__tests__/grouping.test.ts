@@ -35,7 +35,7 @@ function video(id: string, opts: Partial<MediaInfo>): MediaInfo {
 }
 
 describe('groupDuplicates - images', () => {
-  it('clusters near-duplicates (distance <= 8) and leaves unrelated images ungrouped', () => {
+  it('clusters near-duplicates (distance <= 8) and leaves unrelated images ungrouped', async () => {
     // scene A: 3 near-duplicates (hashes 0n, 1n, 7n -> pairwise distances 1, 3, 2, all <= 8)
     const a1 = image('a1', { dHash: 0n, width: 800, height: 600, fileSizeBytes: 30000 });
     const a2 = image('a2', { dHash: 1n, width: 800, height: 600, fileSizeBytes: 20000 });
@@ -50,7 +50,7 @@ describe('groupDuplicates - images', () => {
     const unique1 = image('unique1', { dHash: 0x0f0f0f0f0f0f0f0fn });
     const unique2 = image('unique2', { dHash: 0x00ff00ff00ff00ffn });
 
-    const groups = groupDuplicates([a1, a2, a3, b1, b2, unique1, unique2]);
+    const groups = await groupDuplicates([a1, a2, a3, b1, b2, unique1, unique2]);
 
     expect(groups.length).toBe(2);
     const groupIds = groups.map((g) => g.photos.map((p) => p.id).sort());
@@ -58,101 +58,101 @@ describe('groupDuplicates - images', () => {
     expect(groupIds).toContainEqual(['b1', 'b2']);
   });
 
-  it('picks the highest-resolution photo as keeper, tie-broken by sharpness', () => {
+  it('picks the highest-resolution photo as keeper, tie-broken by sharpness', async () => {
     const lowRes = image('low', { dHash: 0n, width: 400, height: 300, blurScore: 500 });
     const highRes = image('high', { dHash: 1n, width: 1600, height: 1200, blurScore: 50 });
-    const groups = groupDuplicates([lowRes, highRes]);
+    const groups = await groupDuplicates([lowRes, highRes]);
 
     expect(groups.length).toBe(1);
     expect(groups[0].suggestedKeeper.id).toBe('high');
   });
 
-  it('breaks a resolution tie by preferring the sharper (higher blurScore) photo', () => {
+  it('breaks a resolution tie by preferring the sharper (higher blurScore) photo', async () => {
     const blurry = image('blurry', { dHash: 0n, width: 800, height: 600, blurScore: 10 });
     const sharp = image('sharp', { dHash: 1n, width: 800, height: 600, blurScore: 300 });
-    const groups = groupDuplicates([blurry, sharp]);
+    const groups = await groupDuplicates([blurry, sharp]);
 
     expect(groups[0].suggestedKeeper.id).toBe('sharp');
   });
 
-  it('computes reclaimableBytes as the sum of every non-keeper file size', () => {
+  it('computes reclaimableBytes as the sum of every non-keeper file size', async () => {
     const keeper = image('keeper', { dHash: 0n, width: 1600, height: 1200, fileSizeBytes: 5_000_000 });
     const dup1 = image('dup1', { dHash: 1n, width: 800, height: 600, fileSizeBytes: 1_000_000 });
     const dup2 = image('dup2', { dHash: 2n, width: 800, height: 600, fileSizeBytes: 2_000_000 });
 
-    const groups = groupDuplicates([keeper, dup1, dup2]);
+    const groups = await groupDuplicates([keeper, dup1, dup2]);
     expect(groups[0].suggestedKeeper.id).toBe('keeper');
     expect(groups[0].reclaimableBytes).toBe(3_000_000);
   });
 });
 
 describe('groupDuplicates - videos', () => {
-  it('clusters videos with matching duration/resolution and size within 5%', () => {
+  it('clusters videos with matching duration/resolution and size within 5%', async () => {
     const v1 = video('v1', { durationSeconds: 10, width: 640, height: 480, fileSizeBytes: 1_000_000 });
     const v2 = video('v2', { durationSeconds: 10, width: 640, height: 480, fileSizeBytes: 1_020_000 }); // 2% diff
     const v3 = video('v3', { durationSeconds: 20, width: 640, height: 480, fileSizeBytes: 1_000_000 }); // different duration
 
-    const groups = groupDuplicates([v1, v2, v3]);
+    const groups = await groupDuplicates([v1, v2, v3]);
     expect(groups.length).toBe(1);
     expect(groups[0].photos.map((p) => p.id).sort()).toEqual(['v1', 'v2']);
   });
 
-  it('does not cluster videos whose size differs by more than the 5% tolerance', () => {
+  it('does not cluster videos whose size differs by more than the 5% tolerance', async () => {
     const v1 = video('v1', { durationSeconds: 10, width: 640, height: 480, fileSizeBytes: 1_000_000 });
     const v2 = video('v2', { durationSeconds: 10, width: 640, height: 480, fileSizeBytes: 1_200_000 }); // 20% diff
 
-    expect(groupDuplicates([v1, v2]).length).toBe(0);
+    expect((await groupDuplicates([v1, v2])).length).toBe(0);
   });
 
-  it('falls back to exact byte-size matching for unknown-metadata (folder-scanned) videos', () => {
+  it('falls back to exact byte-size matching for unknown-metadata (folder-scanned) videos', async () => {
     const unknown1 = video('unknown1', { durationSeconds: 0, width: 0, height: 0, fileSizeBytes: 500_000 });
     const unknown2 = video('unknown2', { durationSeconds: 0, width: 0, height: 0, fileSizeBytes: 500_000 });
     const unknown3 = video('unknown3', { durationSeconds: 0, width: 0, height: 0, fileSizeBytes: 500_001 });
 
-    const groups = groupDuplicates([unknown1, unknown2, unknown3]);
+    const groups = await groupDuplicates([unknown1, unknown2, unknown3]);
     expect(groups.length).toBe(1);
     expect(groups[0].photos.map((p) => p.id).sort()).toEqual(['unknown1', 'unknown2']);
   });
 
-  it('does NOT treat every unknown-metadata video as a match for every other one', () => {
+  it('does NOT treat every unknown-metadata video as a match for every other one', async () => {
     // Regression guard: unknown metadata must fall back to exact size
     // match, not "always match" — otherwise every folder-scanned video
     // with unreadable metadata would incorrectly cluster together.
     const unknownA = video('unknownA', { durationSeconds: 0, width: 0, height: 0, fileSizeBytes: 111 });
     const unknownB = video('unknownB', { durationSeconds: 0, width: 0, height: 0, fileSizeBytes: 999 });
-    expect(groupDuplicates([unknownA, unknownB]).length).toBe(0);
+    expect((await groupDuplicates([unknownA, unknownB])).length).toBe(0);
   });
 
-  it('clusters videos by keyframe similarity + close duration, even with very different file sizes', () => {
+  it('clusters videos by keyframe similarity + close duration, even with very different file sizes', async () => {
     // Keyframe hash is the primary signal now — two re-encodes of the same
     // clip can have wildly different file sizes and still be a match.
     const v1 = video('v1', { dHash: 0n, durationSeconds: 30, fileSizeBytes: 5_000_000 });
     const v2 = video('v2', { dHash: 1n, durationSeconds: 31, fileSizeBytes: 800_000 });
-    const groups = groupDuplicates([v1, v2]);
+    const groups = await groupDuplicates([v1, v2]);
     expect(groups.length).toBe(1);
     expect(groups[0].photos.map((p) => p.id).sort()).toEqual(['v1', 'v2']);
   });
 
-  it('does not cluster similar-keyframe videos whose durations are too far apart', () => {
+  it('does not cluster similar-keyframe videos whose durations are too far apart', async () => {
     // Regression guard: a shared opening frame (e.g. both start on a
     // similar scene) must not be enough on its own — two unrelated clips
     // shouldn't merge just because they look alike for one frame.
     const v1 = video('v1', { dHash: 0n, durationSeconds: 10, fileSizeBytes: 1_000_000 });
     const v2 = video('v2', { dHash: 1n, durationSeconds: 120, fileSizeBytes: 1_000_000 });
-    expect(groupDuplicates([v1, v2]).length).toBe(0);
+    expect((await groupDuplicates([v1, v2])).length).toBe(0);
   });
 
-  it('does not cluster videos whose keyframes are too different, even with identical duration', () => {
+  it('does not cluster videos whose keyframes are too different, even with identical duration', async () => {
     const v1 = video('v1', { dHash: 0n, durationSeconds: 10, fileSizeBytes: 1_000_000 });
     const v2 = video('v2', { dHash: 0xffffffffffffffffn, durationSeconds: 10, fileSizeBytes: 1_000_000 });
-    expect(groupDuplicates([v1, v2]).length).toBe(0);
+    expect((await groupDuplicates([v1, v2])).length).toBe(0);
   });
 
-  it('falls back to loose size tolerance for keyframe-matched videos with unknown duration', () => {
+  it('falls back to loose size tolerance for keyframe-matched videos with unknown duration', async () => {
     const v1 = video('v1', { dHash: 0n, durationSeconds: 0, fileSizeBytes: 1_000_000 });
     const v2 = video('v2', { dHash: 1n, durationSeconds: 0, fileSizeBytes: 1_150_000 }); // 15% diff, within 4x the 5% tolerance
     const v3 = video('v3', { dHash: 2n, durationSeconds: 0, fileSizeBytes: 3_000_000 }); // way outside
-    const groups = groupDuplicates([v1, v2, v3]);
+    const groups = await groupDuplicates([v1, v2, v3]);
     expect(groups.length).toBe(1);
     expect(groups[0].photos.map((p) => p.id).sort()).toEqual(['v1', 'v2']);
   });

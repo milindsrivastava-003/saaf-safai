@@ -74,6 +74,8 @@ interface ScanStoreState {
   deleteCurrent: () => void;
   removeFromTrash: (photo: MediaInfo) => void;
   confirmDeleteTrash: () => Promise<number>;
+  deleteBlurry: (selectedIds: Set<string>) => Promise<void>;
+  addNewAsset: (asset: MediaLibrary.Asset) => Promise<void>;
   reset: () => void;
 }
 
@@ -187,7 +189,7 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
     metrics.indexingDurationMs = result.indexingDurationMs;
     metrics.hashFailureCount = result.hashFailureCount;
     metrics.cacheHitCount = result.cacheHitCount;
-    finishScan(set, get, result.media);
+    await finishScan(set, get, result.media);
   },
 
   // ---- shared ----
@@ -213,6 +215,53 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
 
   removeFromTrash: (photo: MediaInfo) => {
     set((s) => ({ trash: s.trash.filter((m) => m.id !== photo.id) }));
+  },
+
+  deleteBlurry: async (selectedIds: Set<string>): Promise<void> => {
+    const { blurryOutsideGroups, usingGallerySource, allMedia, metrics } = get();
+    const toDelete = blurryOutsideGroups.filter((m) => selectedIds.has(m.id));
+    if (toDelete.length === 0) return;
+
+    const deleteStart = Date.now();
+    let deletedIds: Set<string>;
+
+    if (usingGallerySource) {
+      const ids = toDelete.map((m) => m.id);
+      const deleted = await gallery.deleteAssets(ids);
+      deletedIds = new Set(deleted);
+    } else {
+      deletedIds = new Set<string>();
+      for (const m of toDelete) {
+        if (m.filePath) {
+          const ok = await folder.deleteFile(m.filePath);
+          if (ok) deletedIds.add(m.id);
+        }
+      }
+    }
+
+    await removeCached([...deletedIds]);
+
+    const freedBytes = toDelete.filter((m) => deletedIds.has(m.id)).reduce((sum, m) => sum + m.fileSizeBytes, 0);
+    metrics.filesDeleted += deletedIds.size;
+    metrics.bytesReclaimed += freedBytes;
+    metrics.deletionDurationMs += Date.now() - deleteStart;
+
+    const newMedia = allMedia.filter((m) => !deletedIds.has(m.id));
+    const newGroups = await groupDuplicates(newMedia);
+
+    set({
+      allMedia: newMedia,
+      groups: newGroups,
+      blurryOutsideGroups: computeBlurryOutsideGroups(newMedia, newGroups),
+      reviewQueue: buildReviewQueue(newGroups),
+      reviewCursor: 0,
+    });
+
+    try {
+      metrics.freeBytesAfterCleanup = (await getStorageSnapshot()).freeBytes;
+    } catch (err) {
+      console.warn('[scanStore] getStorageSnapshot (after blurry delete) failed:', err);
+    }
   },
 
   confirmDeleteTrash: async () => {
@@ -263,7 +312,7 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
       console.warn('[scanStore] getStorageSnapshot (after) failed:', err);
     }
 
-    const groups = groupDuplicates(remainingMedia);
+    const groups = await groupDuplicates(remainingMedia);
     set({
       trash: remainingTrash,
       allMedia: remainingMedia,
@@ -276,6 +325,29 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
     });
 
     return deletedCount;
+  },
+
+  addNewAsset: async (asset: MediaLibrary.Asset): Promise<void> => {
+    const { phase, allMedia, assetsById } = get();
+    if (phase !== 'done') return;
+    if (assetsById.has(asset.id)) return;
+
+    const info = await gallery.processSingleAsset(asset);
+    if (!info) return;
+
+    const newMedia = [...allMedia, info];
+    const newAssetsById = new Map(assetsById);
+    newAssetsById.set(asset.id, asset);
+    const groups = await groupDuplicates(newMedia);
+
+    set({
+      allMedia: newMedia,
+      assetsById: newAssetsById,
+      groups,
+      blurryOutsideGroups: computeBlurryOutsideGroups(newMedia, groups),
+      reviewQueue: buildReviewQueue(groups),
+      reviewCursor: 0,
+    });
   },
 
   reset: () => {
@@ -322,18 +394,18 @@ async function runGalleryScan(
   metrics.indexingDurationMs = result.indexingDurationMs;
   metrics.hashFailureCount = result.hashFailureCount;
   metrics.cacheHitCount = result.cacheHitCount;
-  finishScan(set, get, result.media);
+  await finishScan(set, get, result.media);
 }
 
-function finishScan(
+async function finishScan(
   set: (partial: Partial<ScanStoreState>) => void,
   get: () => ScanStoreState,
   media: MediaInfo[],
-): void {
+): Promise<void> {
   const metrics = get().metrics;
 
   const groupingStart = Date.now();
-  const groups = groupDuplicates(media);
+  const groups = await groupDuplicates(media);
   metrics.groupingDurationMs = Date.now() - groupingStart;
 
   const blurryOutsideGroups = computeBlurryOutsideGroups(media, groups);
