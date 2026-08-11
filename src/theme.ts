@@ -15,6 +15,10 @@ export const theme = {
     mist: '#7A8699',
     mistDim: '#4A5568',
     hairline: 'rgba(122, 134, 153, 0.16)',
+    /** "We can't see inside this" — rendered as a hatch pattern, not a
+     * solid fill, on the Storage donut. Distinct from ink2 so it doesn't
+     * read as just another surface color. */
+    unknown: '#2A3340',
   },
   font: {
     mono: 'monospace',
