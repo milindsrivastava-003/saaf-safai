@@ -7,9 +7,11 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.spacecleaner.spacecleanerrn"
     },
     "android": {
+      "package": "com.spacecleaner.spacecleanerrn",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -20,6 +22,24 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      "expo-image",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Space Cleaner needs access to your photos and videos to find duplicates and junk to clean up.",
+          "savePhotosPermission": "Space Cleaner needs permission to delete photos/videos you approve during cleanup.",
+          "isAccessMediaLocationEnabled": false
+        }
+      ],
+      "expo-sqlite",
+      [
+        "expo-notifications",
+        {
+          "color": "#4DF0C8"
+        }
+      ]
+    ]
   }
 }
