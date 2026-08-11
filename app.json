@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "spacecleaner-rn",
+    "name": "Saaf Safai",
     "slug": "spacecleaner-rn",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -28,8 +28,8 @@
       [
         "expo-media-library",
         {
-          "photosPermission": "Space Cleaner needs access to your photos and videos to find duplicates and junk to clean up.",
-          "savePhotosPermission": "Space Cleaner needs permission to delete photos/videos you approve during cleanup.",
+          "photosPermission": "Saaf Safai needs access to your photos and videos to find duplicates and junk to clean up.",
+          "savePhotosPermission": "Saaf Safai needs permission to delete photos/videos you approve during cleanup.",
           "isAccessMediaLocationEnabled": false
         }
       ],

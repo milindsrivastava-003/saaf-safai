@@ -20,7 +20,7 @@ export function HomeStackNavigator() {
         contentStyle: { backgroundColor: theme.color.void },
       }}
     >
-      <Stack.Screen name="Home" component={HomeScreen} options={{ title: 'Space Cleaner' }} />
+      <Stack.Screen name="Home" component={HomeScreen} options={{ title: 'Saaf Safai' }} />
       <Stack.Screen name="Review" component={ReviewScreen} options={{ title: 'Review' }} />
       <Stack.Screen name="Summary" component={SummaryScreen} options={{ title: 'Cleanup complete' }} />
       <Stack.Screen name="Metrics" component={MetricsScreen} options={{ title: 'Performance' }} />
