@@ -4,6 +4,8 @@ import { MaterialIcons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { HomeStackParamList } from '../navigation/types';
 import { useJunkStore } from '../state/junkStore';
+import { useOnboardingStore } from '../state/onboardingStore';
+import { currentPackageName } from './OnboardingScreen';
 import { isJunkCandidate, CATEGORY_LABEL, type JunkFile } from '../models/JunkFile';
 import { AppButton } from '../components/AppButton';
 import { CircularProgress } from '../components/CircularProgress';
@@ -26,12 +28,45 @@ export function JunkScreen({ navigation }: Props) {
 
 function IdleView() {
   const startScan = useJunkStore((s) => s.startScan);
+  const startFullScan = useJunkStore((s) => s.startFullScan);
+  const needsAllFiles = useJunkStore((s) => s.needsAllFilesAccess);
+  const requestAllFiles = useOnboardingStore((s) => s.requestAllFilesAccess);
+  const allFilesState = useOnboardingStore((s) => s.permissions.allFiles);
+
+  const canScanEverything = allFilesState === 'granted';
+
   return (
     <View style={styles.center}>
       <MaterialIcons name="folder-delete" size={40} color={theme.color.mist} />
-      <Text style={styles.body}>Pick a folder to find junk — APKs, archives, duplicate docs, old cache files.</Text>
+      <Text style={styles.body}>
+        Find junk — APKs, archives, documents and old cache files.
+      </Text>
+
       <View style={{ height: 20 }} />
-      <AppButton label="Pick a folder" icon="folder-open" onPress={startScan} />
+
+      {/* Scanning everything is the mode that actually finds stray APKs:
+          picking a single folder only ever sees what the user thought to
+          choose. Offered first when it's available. */}
+      {canScanEverything ? (
+        <AppButton label="Scan whole device" icon="storage" onPress={startFullScan} />
+      ) : (
+        <AppButton
+          label="Scan whole device"
+          icon="storage"
+          onPress={() => requestAllFiles(currentPackageName())}
+        />
+      )}
+
+      <View style={{ height: 8 }} />
+      <AppButton label="Pick a folder instead" variant="text" icon="folder-open" onPress={startScan} />
+
+      {!canScanEverything && (
+        <Text style={styles.accessNote}>
+          {needsAllFiles
+            ? 'Full-device scanning needs “All files access”. Turn it on in the system screen, then come back and try again.'
+            : 'Scanning the whole device needs “All files access”, which Android grants in system settings. Without it, only folders you pick can be searched.'}
+        </Text>
+      )}
     </View>
   );
 }
@@ -151,6 +186,14 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: theme.color.void },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
   body: { fontSize: 14, color: theme.color.mist, textAlign: 'center', marginTop: 10, lineHeight: 20 },
+  accessNote: {
+    fontSize: 12,
+    lineHeight: 18,
+    color: theme.color.mistDim,
+    textAlign: 'center',
+    marginTop: 16,
+    paddingHorizontal: 8,
+  },
   tag: { fontFamily: theme.font.mono, fontSize: 11, letterSpacing: 3, color: theme.color.mist, marginTop: 18 },
   ringCount: { fontFamily: theme.font.mono, fontSize: 18, color: theme.color.text, fontVariant: ['tabular-nums'] },
   ringOf: { color: theme.color.mistDim },

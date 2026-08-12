@@ -2,7 +2,8 @@ import { create } from 'zustand';
 import type { JunkFile } from '../models/JunkFile';
 import { isJunkCandidate } from '../models/JunkFile';
 import { pickFolder } from '../services/folderScanner';
-import { scanFolderForJunk, deleteJunkFile } from '../services/junkScanner';
+import { scanFolderForJunk, scanAllSharedStorage, deleteJunkFile } from '../services/junkScanner';
+import { checkAllFilesAccess } from '../services/permissions';
 import {
   startBackgroundScan,
   updateBackgroundScanProgress,
@@ -26,10 +27,18 @@ interface JunkStoreState {
   lastDeletedCount: number;
   lastFreedBytes: number;
 
+  /** True when a device-wide scan was requested but All Files Access isn't
+   * granted, so the UI can explain and offer the settings route. */
+  needsAllFilesAccess: boolean;
+  /** Whether the last scan covered all shared storage or one picked folder —
+   * shown so "we found nothing" is never ambiguous about how much we looked at. */
+  lastScanWasFullDevice: boolean;
+
   candidateBytes: () => number;
   selectedBytes: () => number;
 
   startScan: () => Promise<void>;
+  startFullScan: () => Promise<void>;
   toggleSelect: (id: string) => void;
   selectAllCandidates: () => void;
   clearSelection: () => void;
@@ -45,6 +54,8 @@ export const useJunkStore = create<JunkStoreState>()((set, get) => ({
   selectedIds: new Set(),
   lastDeletedCount: 0,
   lastFreedBytes: 0,
+  needsAllFilesAccess: false,
+  lastScanWasFullDevice: false,
 
   candidateBytes: () => get().files.filter(isJunkCandidate).reduce((sum, f) => sum + f.sizeBytes, 0),
   selectedBytes: () => {
@@ -55,33 +66,23 @@ export const useJunkStore = create<JunkStoreState>()((set, get) => ({
   startScan: async () => {
     const directoryUri = await pickFolder();
     if (!directoryUri) return;
+    await runJunkScan(set, false, directoryUri);
+  },
 
-    set({ phase: 'scanning', progressDone: 0, progressTotal: 0, files: [], selectedIds: new Set() });
-
-    try {
-      useScanStore.getState().metrics.freeBytesBeforeScan = (await getStorageSnapshot()).freeBytes;
-    } catch (err) {
-      console.warn('[junkStore] getStorageSnapshot (before) failed:', err);
+  /**
+   * Device-wide scan of shared storage. This is the mode that finds stray
+   * APKs and archives: the folder-pick flow only ever sees the one folder
+   * the user thought to choose, so anything sitting somewhere they didn't
+   * pick was never discovered at all.
+   */
+  startFullScan: async () => {
+    const access = await checkAllFilesAccess();
+    if (access !== 'granted') {
+      set({ needsAllFilesAccess: true });
+      return;
     }
-
-    await startBackgroundScan('Scanning for junk files…').catch((err) =>
-      console.warn('[junkStore] startBackgroundScan failed (scan continues in foreground only):', err),
-    );
-
-    const result = await scanFolderForJunk(directoryUri, (done, total) => {
-      set({ progressDone: done, progressTotal: total });
-      void updateBackgroundScanProgress(done, total);
-    });
-
-    const preselected = new Set(result.files.filter(isJunkCandidate).map((f) => f.id));
-    set({ phase: 'done', files: result.files, selectedIds: preselected });
-
-    void stopBackgroundScan();
-    void notifyScanComplete(
-      result.candidateCount > 0
-        ? `${result.candidateCount} junk file(s) found, ${formatBytes(result.candidateBytes)} reclaimable.`
-        : 'No junk found in that folder.',
-    );
+    set({ needsAllFilesAccess: false });
+    await runJunkScan(set, true);
   },
 
   toggleSelect: (id: string) => {
@@ -144,3 +145,65 @@ export const useJunkStore = create<JunkStoreState>()((set, get) => ({
     });
   },
 }));
+
+/**
+ * Shared body of both junk scan modes.
+ *
+ * Pulled out so the folder-picked and device-wide scans cannot drift in how
+ * they report progress, preselect candidates or notify — the only thing
+ * that differs between them is which tree gets walked.
+ */
+async function runJunkScan(
+  set: (partial: Partial<JunkStoreState>) => void,
+  fullDevice: boolean,
+  directoryUri?: string,
+): Promise<void> {
+  set({
+    phase: 'scanning',
+    progressDone: 0,
+    progressTotal: 0,
+    files: [],
+    selectedIds: new Set(),
+    lastScanWasFullDevice: fullDevice,
+  });
+
+  try {
+    useScanStore.getState().metrics.freeBytesBeforeScan = (await getStorageSnapshot()).freeBytes;
+  } catch (err) {
+    console.warn('[junkStore] getStorageSnapshot (before) failed:', err);
+  }
+
+  await startBackgroundScan('Scanning for junk files…').catch((err) =>
+    console.warn('[junkStore] startBackgroundScan failed (scan continues in foreground only):', err),
+  );
+
+  const onProgress = (done: number, total: number) => {
+    set({ progressDone: done, progressTotal: total });
+    void updateBackgroundScanProgress(done, total);
+  };
+
+  let result;
+  try {
+    result = fullDevice
+      ? await scanAllSharedStorage(onProgress)
+      : await scanFolderForJunk(directoryUri as string, onProgress);
+  } catch (err) {
+    // A failed scan must not strand the UI in 'scanning' forever.
+    console.error('[junkStore] junk scan failed:', err);
+    set({ phase: 'idle' });
+    void stopBackgroundScan();
+    return;
+  }
+
+  const preselected = new Set(result.files.filter(isJunkCandidate).map((f) => f.id));
+  set({ phase: 'done', files: result.files, selectedIds: preselected });
+
+  void stopBackgroundScan();
+  void notifyScanComplete(
+    result.candidateCount > 0
+      ? `${result.candidateCount} junk file(s) found, ${formatBytes(result.candidateBytes)} reclaimable.`
+      : fullDevice
+        ? 'No junk found in accessible storage.'
+        : 'No junk found in that folder.',
+  );
+}

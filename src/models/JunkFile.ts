@@ -1,4 +1,4 @@
-export type JunkCategory = 'apk' | 'archive' | 'document' | 'cache' | 'other';
+export type JunkCategory = 'apk' | 'archive' | 'document' | 'audio' | 'cache' | 'other';
 
 export interface JunkFile {
   id: string; // SAF file uri
@@ -17,14 +17,27 @@ export interface JunkFile {
   looksUnused: boolean;
 }
 
+/**
+ * Whether a file is pre-ticked for deletion.
+ *
+ * Audio is deliberately excluded from the "old and large" rule: music the
+ * user hasn't opened in months is not junk, it's a library, and a scan that
+ * silently pre-selects someone's music for deletion is the kind of mistake
+ * that loses all trust in the app. Audio still shows up in the list and can
+ * be selected manually — it is just never selected *for* them.
+ */
 export function isJunkCandidate(f: JunkFile): boolean {
-  return f.category === 'apk' || f.duplicateGroupId != null || f.looksUnused;
+  if (f.category === 'apk') return true;
+  if (f.duplicateGroupId != null) return true;
+  if (f.category === 'audio') return false;
+  return f.looksUnused;
 }
 
 export const CATEGORY_LABEL: Record<JunkCategory, string> = {
   apk: 'APK',
   archive: 'Archive',
   document: 'Document',
+  audio: 'Audio',
   cache: 'Cache/temp',
   other: 'Other',
 };

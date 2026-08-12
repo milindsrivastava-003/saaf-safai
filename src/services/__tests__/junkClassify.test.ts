@@ -116,3 +116,69 @@ describe('isJunkCandidate', () => {
     );
   });
 });
+
+describe('device-wide scan coverage', () => {
+  it('classifies audio files as their own category', () => {
+    for (const ext of ['.mp3', '.m4a', '.flac', '.wav', '.ogg', '.opus', '.aac', '.wma']) {
+      expect(categoryOf(ext)).toBe('audio');
+    }
+  });
+
+  it('classifies the wider set of installer and archive extensions', () => {
+    for (const ext of ['.apk', '.xapk', '.apks', '.apkm', '.obb']) {
+      expect(categoryOf(ext)).toBe('apk');
+    }
+    for (const ext of ['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.iso', '.tgz']) {
+      expect(categoryOf(ext)).toBe('archive');
+    }
+  });
+
+  it('classifies additional document and partial-download extensions', () => {
+    for (const ext of ['.epub', '.mobi', '.rtf', '.odt', '.ods']) {
+      expect(categoryOf(ext)).toBe('document');
+    }
+    for (const ext of ['.download', '.partial', '.crdownload', '.part']) {
+      expect(categoryOf(ext)).toBe('cache');
+    }
+  });
+
+  it('still leaves photos and videos to the media scanner', () => {
+    for (const ext of ['.jpg', '.png', '.heic', '.mp4', '.mov', '.webm']) {
+      expect(categoryOf(ext)).toBeNull();
+    }
+  });
+});
+
+describe('isJunkCandidate — audio safety', () => {
+  function file(overrides: Partial<JunkFile>): JunkFile {
+    return {
+      id: 'x',
+      uri: 'file:///x',
+      name: 'x',
+      category: 'other',
+      extension: '.x',
+      sizeBytes: 100 * 1024 * 1024,
+      modified: new Date(0),
+      duplicateGroupId: null,
+      looksUnused: true,
+      ...overrides,
+    };
+  }
+
+  it('never pre-selects old, large audio for deletion', () => {
+    // A music library is not junk just because it hasn't been touched in
+    // months. Pre-ticking someone's music would be an unrecoverable mistake.
+    expect(isJunkCandidate(file({ category: 'audio', looksUnused: true }))).toBe(false);
+  });
+
+  it('still pre-selects exact-duplicate audio', () => {
+    expect(
+      isJunkCandidate(file({ category: 'audio', duplicateGroupId: 'dup-1' })),
+    ).toBe(true);
+  });
+
+  it('still pre-selects APKs and old large non-audio files', () => {
+    expect(isJunkCandidate(file({ category: 'apk', looksUnused: false }))).toBe(true);
+    expect(isJunkCandidate(file({ category: 'archive', looksUnused: true }))).toBe(true);
+  });
+});
