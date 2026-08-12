@@ -26,11 +26,21 @@ export function registerForegroundService(): void {
   // no-op — see file header.
 }
 
+/**
+ * Reports whether we may post a notification. Deliberately does NOT request
+ * the permission: this runs at the *end* of a scan, and popping a system
+ * dialog there — after the user has been waiting, with no explanation of
+ * why — was exactly the surprise-prompt behaviour the onboarding flow
+ * replaced. Notifications are requested up front (see services/permissions)
+ * and simply skipped here if the user declined.
+ */
 export async function ensureNotificationPermission(): Promise<boolean> {
-  const current = await Notifications.getPermissionsAsync();
-  if (current.granted) return true;
-  const requested = await Notifications.requestPermissionsAsync();
-  return requested.granted;
+  try {
+    const current = await Notifications.getPermissionsAsync();
+    return current.granted;
+  } catch {
+    return false;
+  }
 }
 
 export async function startBackgroundScan(_title: string): Promise<void> {

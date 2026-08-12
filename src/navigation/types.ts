@@ -12,4 +12,5 @@ export type HomeStackParamList = {
 export type RootTabParamList = {
   Clean: NavigatorScreenParams<HomeStackParamList>;
   Storage: undefined;
+  Privacy: undefined;
 };

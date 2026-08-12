@@ -1,0 +1,37 @@
+diff --git a/node_modules/onnxruntime-react-native/android/build.gradle b/node_modules/onnxruntime-react-native/android/build.gradle
+index 41b4359..df6c6f6 100644
+--- a/node_modules/onnxruntime-react-native/android/build.gradle
++++ b/node_modules/onnxruntime-react-native/android/build.gradle
+@@ -82,6 +82,15 @@ android {
+     externalNativeBuild {
+       cmake {
+         cppFlags "-O2 -frtti -fexceptions -Wall -Wno-unused-variable -fstack-protector-all"
++        // Android 15+ runs on 16 KB memory pages. libonnxruntimejsi.so is
++        // compiled here and defaulted to 4 KB segment alignment, which made
++        // the device report "ELF alignment check failed" and fall back to
++        // page-size compat mode. (ORT's own prebuilt libonnxruntime.so is
++        // already 16 KB aligned; this locally built JSI shim was the only
++        // one failing.) Google Play requires 16 KB support for new uploads,
++        // so this is a release blocker, not just a warning.
++        arguments "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384",
++          "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,max-page-size=16384"
+         if (REACT_NATIVE_MINOR_VERSION >= 71) {
+           // fabricjni required c++_shared
+           arguments "-DANDROID_STL=c++_shared",
+@@ -247,7 +256,15 @@ dependencies {
+     extractLibs "com.microsoft.onnxruntime:onnxruntime-android:latest.integration@aar"
+   }
+ 
+-  if (VersionNumber.parse(REACT_NATIVE_VERSION) < VersionNumber.parse("0.71")) {
++  // `org.gradle.util.VersionNumber` was removed in Gradle 9 (this project
++  // builds with 9.3.1), so the original `VersionNumber.parse(...)` call fails
++  // configuration outright. Parsed manually instead. The branch only applies
++  // to React Native < 0.71 and is dead code here (RN 0.86), but it is kept
++  // so the patch changes only the API used, not the behaviour.
++  def rnParts = REACT_NATIVE_VERSION.tokenize('.')
++  def rnMajor = rnParts.size() > 0 ? rnParts[0].toInteger() : 0
++  def rnMinor = rnParts.size() > 1 ? rnParts[1].toInteger() : 0
++  if (rnMajor == 0 && rnMinor < 71) {
+     extractLibs "com.facebook.fbjni:fbjni:+:headers"
+     extractLibs "com.facebook.fbjni:fbjni:+"
+   }
