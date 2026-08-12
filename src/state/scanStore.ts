@@ -7,6 +7,9 @@ import { DuplicateGroup, groupDuplicates } from '../services/grouping';
 import * as gallery from '../services/galleryScanner';
 import * as folder from '../services/folderScanner';
 import { removeCached } from '../services/hashCache';
+import { removeEmbeddings } from '../services/ai/embeddingCache';
+import { profiler } from '../services/scanProfiler';
+import { GALLERY_SCAN_CONCURRENCY } from '../services/galleryScanner';
 import {
   startBackgroundScan,
   updateBackgroundScanProgress,
@@ -15,6 +18,10 @@ import {
 } from '../services/backgroundScan';
 import { formatBytes } from '../utils/format';
 import { getStorageSnapshot } from '../services/deviceStorage';
+import { Dimensions } from 'react-native';
+import { runAiEnhancement } from '../services/ai/aiEnhancement';
+import { getLoadedVariant } from '../services/ai/embeddingEngine';
+import type { CandidateReason } from '../services/ai/candidateSelection';
 
 export interface ReviewItem {
   photo: MediaInfo;
@@ -22,6 +29,10 @@ export interface ReviewItem {
   groupNumber: number;
   totalGroups: number;
 }
+
+/** Status of the post-scan on-device AI pass. Separate from ScanPhase so the
+ * UI can show a finished scan while enhancement is still running. */
+export type AiPhase = 'idle' | 'running' | 'done' | 'unavailable';
 
 export type ScanPhase =
   | 'idle'
@@ -45,10 +56,24 @@ interface ScanStoreState {
   reviewCursor: number;
   trash: MediaInfo[];
 
+  /** Every photo the user has already keep/delete'd this session. Survives
+   * queue rebuilds so a library change mid-review can't re-present a
+   * decision the user already made. Cleared only by `reset()`. */
+  decidedIds: Set<string>;
+
   lastDeletedCount: number;
   lastFreedBytes: number;
 
   metrics: ScanMetrics;
+
+  /** Master switch for the on-device AI layer. When false nothing is loaded
+   * and no inference runs — the app behaves exactly as it did before AI. */
+  aiEnabled: boolean;
+  aiPhase: AiPhase;
+  aiProgressDone: number;
+  aiProgressTotal: number;
+  /** Why each asset was picked as an AI candidate, for honest UI copy. */
+  aiReasons: Map<string, CandidateReason>;
 
   /** True only when current results came from the gallery scan (ids are
    * MediaLibrary asset ids). False for folder scans (ids are SAF file
@@ -72,22 +97,42 @@ interface ScanStoreState {
   pickFolderAndScan: () => Promise<void>;
   keepCurrent: () => void;
   deleteCurrent: () => void;
+  undoLast: () => void;
+  canUndo: () => boolean;
   removeFromTrash: (photo: MediaInfo) => void;
   confirmDeleteTrash: () => Promise<number>;
   deleteBlurry: (selectedIds: Set<string>) => Promise<void>;
   addNewAsset: (asset: MediaLibrary.Asset) => Promise<void>;
+  setAiEnabled: (enabled: boolean) => void;
   reset: () => void;
 }
 
 let reviewStartedAtMs: number | null = null;
 
-function buildReviewQueue(groups: DuplicateGroup[]): ReviewItem[] {
+/** Cancellation token for the AI pass currently in flight, if any. A new
+ * scan or disabling AI flips this so a stale pass cannot write results for
+ * a library that has already changed. */
+let activeAiSignal: { cancelled: boolean } | null = null;
+
+/**
+ * Builds the swipe queue, optionally excluding items the user has already
+ * decided on.
+ *
+ * The exclusion matters because the queue gets rebuilt whenever the library
+ * changes (a new screenshot arrives, a delete completes). Without it, a
+ * rebuild re-presents photos the user already swiped — including ones
+ * already sitting in the trash, since trashed items stay in `allMedia`
+ * until the deletion is actually confirmed. From the user's side that looks
+ * like decisions being silently undone.
+ */
+function buildReviewQueue(groups: DuplicateGroup[], decidedIds?: Set<string>): ReviewItem[] {
   const queue: ReviewItem[] = [];
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i];
     const keeper = group.suggestedKeeper;
     for (const photo of group.photos) {
       if (photo.id === keeper.id) continue;
+      if (decidedIds?.has(photo.id)) continue;
       queue.push({ photo, keeper, groupNumber: i + 1, totalGroups: groups.length });
     }
   }
@@ -112,11 +157,17 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
   reviewQueue: [],
   reviewCursor: 0,
   trash: [],
+  decidedIds: new Set<string>(),
 
   lastDeletedCount: 0,
   lastFreedBytes: 0,
 
   metrics: new ScanMetrics(),
+  aiEnabled: true,
+  aiPhase: 'idle',
+  aiProgressDone: 0,
+  aiProgressTotal: 0,
+  aiReasons: new Map<string, CandidateReason>(),
   usingGallerySource: false,
 
   totalReclaimableBytes: () => get().groups.reduce((sum, g) => sum + g.reclaimableBytes, 0),
@@ -199,7 +250,11 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
     if (reviewCursor >= reviewQueue.length) return;
     console.log(`[scanStore] keepCurrent: cursor ${reviewCursor} -> ${reviewCursor + 1} of ${reviewQueue.length}`);
     markReviewProgress(get);
-    set((s) => ({ reviewCursor: s.reviewCursor + 1 }));
+    const item = reviewQueue[reviewCursor];
+    set((s) => ({
+      reviewCursor: s.reviewCursor + 1,
+      decidedIds: new Set(s.decidedIds).add(item.photo.id),
+    }));
     markReviewProgress(get);
   },
 
@@ -209,8 +264,47 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
     console.log(`[scanStore] deleteCurrent: cursor ${reviewCursor} -> ${reviewCursor + 1} of ${reviewQueue.length}`);
     markReviewProgress(get);
     const item = reviewQueue[reviewCursor];
-    set((s) => ({ trash: [...s.trash, item.photo], reviewCursor: s.reviewCursor + 1 }));
+    set((s) => ({
+      trash: [...s.trash, item.photo],
+      reviewCursor: s.reviewCursor + 1,
+      decidedIds: new Set(s.decidedIds).add(item.photo.id),
+    }));
     markReviewProgress(get);
+  },
+
+  canUndo: () => get().reviewCursor > 0,
+
+  /**
+   * Steps back one card and reverses that decision.
+   *
+   * Swiping is fast and easy to misfire, and until the trash is confirmed
+   * every decision is still reversible — so there is no reason the user
+   * should have to live with a mis-swipe. Reverses all three pieces of
+   * state a decision writes: the cursor, the trash entry (delete only), and
+   * the decided-id that keeps rebuilt queues from re-presenting the item.
+   *
+   * Only reaches back to items still in the current queue; once a deletion
+   * is confirmed the files are gone and there is nothing to undo.
+   */
+  undoLast: () => {
+    const { reviewCursor, reviewQueue } = get();
+    if (reviewCursor <= 0) return;
+
+    const previous = reviewQueue[reviewCursor - 1];
+    if (!previous) return;
+
+    console.log(`[scanStore] undoLast: cursor ${reviewCursor} -> ${reviewCursor - 1}`);
+    set((s) => {
+      const decided = new Set(s.decidedIds);
+      decided.delete(previous.photo.id);
+      return {
+        reviewCursor: s.reviewCursor - 1,
+        // Safe unconditionally: filtering by id is a no-op when the previous
+        // action was 'keep' and the photo was never added to the trash.
+        trash: s.trash.filter((m) => m.id !== previous.photo.id),
+        decidedIds: decided,
+      };
+    });
   },
 
   removeFromTrash: (photo: MediaInfo) => {
@@ -240,6 +334,9 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
     }
 
     await removeCached([...deletedIds]);
+      // Embeddings are keyed by asset id; leaving them behind would grow the
+      // table unboundedly with vectors for files that no longer exist.
+      await removeEmbeddings([...deletedIds]);
 
     const freedBytes = toDelete.filter((m) => deletedIds.has(m.id)).reduce((sum, m) => sum + m.fileSizeBytes, 0);
     metrics.filesDeleted += deletedIds.size;
@@ -253,7 +350,7 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
       allMedia: newMedia,
       groups: newGroups,
       blurryOutsideGroups: computeBlurryOutsideGroups(newMedia, newGroups),
-      reviewQueue: buildReviewQueue(newGroups),
+      reviewQueue: buildReviewQueue(newGroups, get().decidedIds),
       reviewCursor: 0,
     });
 
@@ -284,6 +381,9 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
       remainingTrash = trash.filter((m) => !deletedIds.has(m.id));
       remainingMedia = allMedia.filter((m) => !deletedIds.has(m.id));
       await removeCached([...deletedIds]);
+      // Embeddings are keyed by asset id; leaving them behind would grow the
+      // table unboundedly with vectors for files that no longer exist.
+      await removeEmbeddings([...deletedIds]);
     } else {
       const stillFailed: MediaInfo[] = [];
       const deletedIds = new Set<string>();
@@ -300,6 +400,9 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
       remainingTrash = stillFailed;
       remainingMedia = allMedia.filter((m) => !deletedIds.has(m.id));
       await removeCached([...deletedIds]);
+      // Embeddings are keyed by asset id; leaving them behind would grow the
+      // table unboundedly with vectors for files that no longer exist.
+      await removeEmbeddings([...deletedIds]);
     }
 
     metrics.deletionDurationMs = Date.now() - deleteStart;
@@ -318,7 +421,7 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
       allMedia: remainingMedia,
       groups,
       blurryOutsideGroups: computeBlurryOutsideGroups(remainingMedia, groups),
-      reviewQueue: buildReviewQueue(groups),
+      reviewQueue: buildReviewQueue(groups, get().decidedIds),
       reviewCursor: 0,
       lastDeletedCount: deletedCount,
       lastFreedBytes: freedBytes,
@@ -328,9 +431,22 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
   },
 
   addNewAsset: async (asset: MediaLibrary.Asset): Promise<void> => {
-    const { phase, allMedia, assetsById } = get();
+    const { phase, allMedia, assetsById, reviewQueue, reviewCursor } = get();
     if (phase !== 'done') return;
     if (assetsById.has(asset.id)) return;
+
+    // Mid-review, do not regroup. Regrouping is a whole-library operation
+    // (tens of seconds on a large library) and it would block the JS thread
+    // while the user is swiping. A photo that arrived after the scan is also
+    // not what the user sat down to review. Record the asset so it isn't
+    // reprocessed, and let the next explicit scan fold it into the results.
+    const midReview = reviewQueue.length > 0 && reviewCursor < reviewQueue.length;
+    if (midReview) {
+      const pendingAssets = new Map(assetsById);
+      pendingAssets.set(asset.id, asset);
+      set({ assetsById: pendingAssets });
+      return;
+    }
 
     const info = await gallery.processSingleAsset(asset);
     if (!info) return;
@@ -340,14 +456,25 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
     newAssetsById.set(asset.id, asset);
     const groups = await groupDuplicates(newMedia);
 
+    // Keep the user's existing decisions out of the rebuilt queue, and keep
+    // the cursor at the front of what remains rather than resetting to the
+    // top of a queue that still contains everything already handled.
+    const decidedIds = get().decidedIds;
     set({
       allMedia: newMedia,
       assetsById: newAssetsById,
       groups,
       blurryOutsideGroups: computeBlurryOutsideGroups(newMedia, groups),
-      reviewQueue: buildReviewQueue(groups),
+      reviewQueue: buildReviewQueue(groups, decidedIds),
       reviewCursor: 0,
     });
+  },
+
+  setAiEnabled: (enabled: boolean) => {
+    // Cancels any pass in flight so turning AI off takes effect immediately
+    // rather than after the current queue drains.
+    if (!enabled && activeAiSignal) activeAiSignal.cancelled = true;
+    set({ aiEnabled: enabled, aiPhase: 'idle' });
   },
 
   reset: () => {
@@ -359,6 +486,7 @@ export const useScanStore = create<ScanStoreState>()((set, get) => ({
       trash: [],
       reviewQueue: [],
       reviewCursor: 0,
+      decidedIds: new Set<string>(),
       lastDeletedCount: 0,
       lastFreedBytes: 0,
     });
@@ -394,6 +522,17 @@ async function runGalleryScan(
   metrics.indexingDurationMs = result.indexingDurationMs;
   metrics.hashFailureCount = result.hashFailureCount;
   metrics.cacheHitCount = result.cacheHitCount;
+  metrics.itemsIndexed = result.indexedCount;
+  metrics.itemsSkipped = result.skippedCount;
+  metrics.itemsFailed = result.failedCount;
+  metrics.failureSamples = result.failures.map((f) => ({
+    filename: f.filename,
+    outcome: f.outcome,
+    reason: f.reason,
+  }));
+  metrics.stageTimings = profiler.snapshot();
+  metrics.workerCapacityMs = profiler.workerCapacityMs;
+  metrics.concurrency = GALLERY_SCAN_CONCURRENCY;
   await finishScan(set, get, result.media);
 }
 
@@ -407,6 +546,12 @@ async function finishScan(
   const groupingStart = Date.now();
   const groups = await groupDuplicates(media);
   metrics.groupingDurationMs = Date.now() - groupingStart;
+  // Recorded alongside the indexing stages so the breakdown covers the whole
+  // automated pipeline, not just the part inside the worker pool.
+  metrics.stageTimings = {
+    ...metrics.stageTimings,
+    grouping: { totalMs: metrics.groupingDurationMs, count: media.length },
+  };
 
   const blurryOutsideGroups = computeBlurryOutsideGroups(media, groups);
 
@@ -417,6 +562,29 @@ async function finishScan(
   metrics.duplicateGroupsFound = groups.length;
   metrics.duplicateItemsFound = groups.reduce((sum, g) => sum + g.photos.length - 1, 0);
   metrics.blurryItemsFound = blurryOutsideGroups.length;
+
+  // Group-size distribution. dHash clustering uses transitive union-find, so
+  // a chain of "each similar to the next" can merge many photos that are not
+  // all similar to each other. When that happens the review queue spends
+  // hundreds of consecutive cards inside one group — which looks to the user
+  // like the reference photo never changes. Logging the shape makes that
+  // diagnosable instead of guessable.
+  if (groups.length > 0) {
+    const sizes = groups.map((g) => g.photos.length).sort((a, b) => b - a);
+    const biggest = sizes[0];
+    const oversized = sizes.filter((s) => s >= 10).length;
+    console.log(
+      `[scanStore] group sizes — largest=${biggest}, ` +
+        `>=10 photos: ${oversized} group(s), median=${sizes[Math.floor(sizes.length / 2)]}, ` +
+        `top5=[${sizes.slice(0, 5).join(', ')}]`,
+    );
+    if (biggest >= 25) {
+      console.warn(
+        `[scanStore] largest duplicate group has ${biggest} photos — review will show the same ` +
+          'reference for that many cards in a row. Likely transitive chaining in clustering.',
+      );
+    }
+  }
 
   const imagesWithHash = media.filter((m) => m.type === 'image' && m.dHash != null).length;
   const imagesTotal = media.filter((m) => m.type === 'image').length;
@@ -439,8 +607,15 @@ async function finishScan(
     blurryOutsideGroups,
     reviewQueue: buildReviewQueue(groups),
     reviewCursor: 0,
+    // A fresh scan is a fresh review: the user explicitly asked to start
+    // over, so prior keep/delete decisions should not filter this queue.
+    decidedIds: new Set<string>(),
     phase: 'done',
   });
+
+  // Results are on screen now. The AI pass runs afterwards and refines them
+  // in place — it is never allowed to delay the user seeing a finished scan.
+  void startAiEnhancement(set, get);
 
   void stopBackgroundScan();
   const reclaimable = groups.reduce((sum, g) => sum + g.reclaimableBytes, 0);
@@ -458,5 +633,101 @@ function markReviewProgress(get: () => ScanStoreState): void {
   }
   if (reviewCursor >= reviewQueue.length && reviewStartedAtMs !== null) {
     metrics.reviewDurationMs = Date.now() - reviewStartedAtMs;
+  }
+}
+
+/**
+ * Runs the on-device AI pass after a scan has finished.
+ *
+ * Fire-and-forget on purpose: `finishScan` has already set phase 'done' and
+ * published results, so this only ever improves what is already on screen.
+ * Every failure path leaves the existing groups untouched.
+ *
+ * Cancellation is cooperative via a token that a new scan flips, so starting
+ * another scan abandons the previous enhancement instead of letting two
+ * passes write to the store.
+ */
+async function startAiEnhancement(
+  set: (partial: Partial<ScanStoreState>) => void,
+  get: () => ScanStoreState,
+): Promise<void> {
+  if (!get().aiEnabled) return;
+
+  // Invalidate any pass still running from a previous scan.
+  if (activeAiSignal) activeAiSignal.cancelled = true;
+  const signal = { cancelled: false };
+  activeAiSignal = signal;
+
+  const metrics = get().metrics;
+  metrics.aiStatus = 'running';
+  set({ aiPhase: 'running', aiProgressDone: 0, aiProgressTotal: 0 });
+
+  try {
+    const { width, height } = Dimensions.get('window');
+    const screenAspect = width > 0 && height > 0 ? width / height : 0.462;
+
+    const result = await runAiEnhancement({
+      media: get().allMedia,
+      groups: get().groups,
+      screenAspect,
+      signal,
+      onProgress: ({ done, total }) => {
+        if (signal.cancelled) return;
+        set({ aiProgressDone: done, aiProgressTotal: total });
+      },
+    });
+
+    if (signal.cancelled) return;
+
+    const o = result.outcome;
+    metrics.aiStatus = o.status === 'completed' ? 'completed' : o.status;
+    metrics.aiUnavailableReason = o.reason ?? null;
+    metrics.aiModelVariant = getLoadedVariant();
+    metrics.aiCandidatesConsidered = o.candidatesConsidered;
+    metrics.aiCandidatesProcessed = o.candidatesProcessed;
+    metrics.aiCacheHits = o.cacheHits;
+    metrics.aiInferenceCount = o.inferenceCount;
+    metrics.aiFailures = o.failures;
+    metrics.aiMergesApplied = o.mergesApplied;
+    metrics.aiDurationMs = o.durationMs;
+    metrics.aiCappedAt = o.cappedAt;
+    metrics.stageTimings = profiler.snapshot();
+
+    console.log(
+      `[ai] ${o.status}: ${o.candidatesProcessed}/${o.candidatesConsidered} candidates, ` +
+        `${o.cacheHits} cached, ${o.inferenceCount} inferred, ${o.failures} failed, ` +
+        `${o.mergesApplied} merges in ${o.durationMs}ms`,
+    );
+
+    if (o.status !== 'completed' || o.mergesApplied === 0) {
+      set({ aiPhase: o.status === 'completed' ? 'done' : 'unavailable', aiReasons: result.reasons });
+      return;
+    }
+
+    // Regrouping changes the review queue, so preserve decisions the user has
+    // already made — the AI must never re-present something already judged.
+    const decided = get().decidedIds;
+    const newGroups = result.groups;
+    const blurry = computeBlurryOutsideGroups(get().allMedia, newGroups);
+
+    metrics.duplicateGroupsFound = newGroups.length;
+    metrics.duplicateItemsFound = newGroups.reduce((sum, g) => sum + g.photos.length - 1, 0);
+    metrics.blurryItemsFound = blurry.length;
+
+    set({
+      groups: newGroups,
+      blurryOutsideGroups: blurry,
+      reviewQueue: buildReviewQueue(newGroups, decided),
+      aiPhase: 'done',
+      aiReasons: result.reasons,
+    });
+  } catch (err) {
+    // AI is an enhancement layer. A crash here must leave the scan intact.
+    console.warn('[ai] enhancement pass failed, scan results unchanged:', err);
+    get().metrics.aiStatus = 'unavailable';
+    get().metrics.aiUnavailableReason = err instanceof Error ? err.message : String(err);
+    set({ aiPhase: 'unavailable' });
+  } finally {
+    if (activeAiSignal === signal) activeAiSignal = null;
   }
 }

@@ -6,6 +6,7 @@ import { useScanStore } from '../state/scanStore';
 import { AppButton } from '../components/AppButton';
 import { ScanDial } from '../components/ScanDial';
 import { CircularProgress } from '../components/CircularProgress';
+import { AiStatusCard } from '../components/AiStatusCard';
 import { formatBytes } from '../utils/format';
 import { theme } from '../theme';
 
@@ -171,6 +172,11 @@ function DoneView({ navigation }: { navigation: Props['navigation'] }) {
         disabled={groups.length === 0}
         onPress={() => navigation.navigate('Review')}
       />
+
+      {/* Below the results and the primary action: the AI pass refines a
+          scan that is already complete, so it must never read as something
+          the user is waiting on before they can proceed. */}
+      <AiStatusCard />
 
       <View style={styles.iconRow}>
         <IconFab icon="refresh" label="Rescan" onPress={startGalleryScan} />
