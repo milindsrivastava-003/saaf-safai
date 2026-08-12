@@ -1,5 +1,5 @@
 import type { MediaInfo } from '../../models/MediaInfo';
-import { groupDuplicates } from '../grouping';
+import { groupDuplicates, DuplicateGroup, DUPLICATE_HAMMING_THRESHOLD } from '../grouping';
 
 function image(id: string, opts: Partial<MediaInfo> & { dHash: bigint }): MediaInfo {
   return {
@@ -73,6 +73,29 @@ describe('groupDuplicates - images', () => {
     const groups = await groupDuplicates([blurry, sharp]);
 
     expect(groups[0].suggestedKeeper.id).toBe('sharp');
+  });
+
+  it('keeps the first candidate when resolution AND sharpness both tie', async () => {
+    // suggestedKeeper picks the max in a single linear pass instead of
+    // sorting a copy. A stable sort taking [0] keeps the earliest of equal
+    // elements, so the linear scan must use a strict > and do the same —
+    // otherwise the chosen keeper could flip between runs.
+    const first = image('first', { dHash: 0n, width: 800, height: 600, blurScore: 100 });
+    const second = image('second', { dHash: 1n, width: 800, height: 600, blurScore: 100 });
+    const groups = await groupDuplicates([first, second]);
+
+    expect(groups[0].suggestedKeeper.id).toBe('first');
+  });
+
+  it('returns a stable keeper/reclaimable across repeated reads (memoised)', async () => {
+    const a = image('a', { dHash: 0n, width: 1600, height: 1200, fileSizeBytes: 4_000_000 });
+    const b = image('b', { dHash: 1n, width: 800, height: 600, fileSizeBytes: 1_500_000 });
+    const groups = await groupDuplicates([a, b]);
+    const g = groups[0];
+
+    expect(g.suggestedKeeper.id).toBe(g.suggestedKeeper.id);
+    expect(g.reclaimableBytes).toBe(1_500_000);
+    expect(g.reclaimableBytes).toBe(1_500_000);
   });
 
   it('computes reclaimableBytes as the sum of every non-keeper file size', async () => {
@@ -155,5 +178,124 @@ describe('groupDuplicates - videos', () => {
     const groups = await groupDuplicates([v1, v2, v3]);
     expect(groups.length).toBe(1);
     expect(groups[0].photos.map((p) => p.id).sort()).toEqual(['v1', 'v2']);
+  });
+});
+
+describe('multi-index hashing produces identical results to exhaustive comparison', () => {
+  /** Brute-force reference: every pair, full Hamming distance, union-find.
+   * This is what the indexed path must agree with exactly — the blocks are
+   * only allowed to narrow the candidate set, never to change an answer. */
+  function referenceGroups(items: MediaInfo[], threshold: number): string[][] {
+    const n = items.length;
+    const parent = Array.from({ length: n }, (_, i) => i);
+    const find = (i: number): number => {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+    const popcount = (a: bigint, b: bigint) => {
+      let x = a ^ b;
+      let c = 0;
+      while (x !== 0n) {
+        c += Number(x & 1n);
+        x >>= 1n;
+      }
+      return c;
+    };
+
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = items[i].dHash;
+        const b = items[j].dHash;
+        if (a == null || b == null) continue;
+        if (popcount(a, b) <= threshold) {
+          const ra = find(i);
+          const rb = find(j);
+          if (ra !== rb) parent[ra] = rb;
+        }
+      }
+    }
+
+    const clusters = new Map<number, string[]>();
+    for (let i = 0; i < n; i++) {
+      const r = find(i);
+      if (!clusters.has(r)) clusters.set(r, []);
+      clusters.get(r)!.push(items[i].id);
+    }
+    return [...clusters.values()]
+      .filter((g) => g.length > 1)
+      .map((g) => g.sort())
+      .sort((a, b) => a[0].localeCompare(b[0]));
+  }
+
+  function actualGroups(groups: DuplicateGroup[]): string[][] {
+    return groups
+      .map((g) => g.photos.map((p) => p.id).sort())
+      .sort((a, b) => a[0].localeCompare(b[0]));
+  }
+
+  it('agrees with brute force across many randomised libraries', async () => {
+    // Deterministic PRNG so any failure is reproducible.
+    let seed = 1337;
+    const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
+    const rnd64 = () => (BigInt(next()) << 33n) | BigInt(next());
+
+    for (let trial = 0; trial < 25; trial++) {
+      const items: MediaInfo[] = [];
+      const count = 40 + (next() % 60);
+
+      for (let i = 0; i < count; i++) {
+        // Mix of unrelated hashes and deliberate near-duplicates of an
+        // earlier item, so clusters of size > 2 actually form.
+        let h: bigint;
+        if (i > 5 && next() % 3 === 0) {
+          const src = items[next() % i].dHash!;
+          // Flip 0..10 bits: straddles the threshold in both directions.
+          const flips = next() % 11;
+          let mask = 0n;
+          for (let f = 0; f < flips; f++) mask |= 1n << BigInt(next() % 64);
+          h = src ^ mask;
+        } else {
+          h = rnd64();
+        }
+        items.push(image(`i${i}`, { dHash: h }));
+      }
+
+      const expected = referenceGroups(items, DUPLICATE_HAMMING_THRESHOLD);
+      const got = actualGroups(await groupDuplicates(items));
+      expect(got).toEqual(expected);
+    }
+    // Property test, not a unit test: 25 randomised libraries, each checked
+    // against a brute-force O(n^2) reference, and groupDuplicates yields to
+    // the event loop as it goes. Comfortably under this on an idle machine,
+    // but the default 5s is too tight when the suite runs in parallel.
+  }, 30_000);
+
+  it('finds exact-duplicate and maximally-distant pairs correctly', async () => {
+    const base = 0xa5a5_5a5a_f0f0_0f0fn;
+    const identical = image('identical', { dHash: base });
+    const same = image('same', { dHash: base });
+    // Exactly at the threshold (8 bits flipped) -> must match.
+    const atThreshold = image('atThreshold', { dHash: base ^ 0xffn });
+    // 9 bits flipped, in a *different* bit region. The region matters:
+    // flipping the low 9 bits would put it within 1 bit of `atThreshold`,
+    // and union-find would then transitively pull it into the group — which
+    // is correct clustering behaviour, but would not test what this asserts.
+    const beyond = image('beyond', { dHash: base ^ 0x1ff0000000000n });
+
+    const groups = await groupDuplicates([identical, same, atThreshold, beyond]);
+    const ids = groups.map((g) => g.photos.map((p) => p.id).sort());
+    expect(ids).toEqual([['atThreshold', 'identical', 'same']]);
+  });
+
+  it('ignores items with no hash', async () => {
+    const a = image('a', { dHash: 0n });
+    const b = image('b', { dHash: 1n });
+    const noHash = { ...image('noHash', { dHash: 0n }), dHash: null } as MediaInfo;
+    const groups = await groupDuplicates([a, b, noHash]);
+    expect(groups.length).toBe(1);
+    expect(groups[0].photos.map((p) => p.id).sort()).toEqual(['a', 'b']);
   });
 });

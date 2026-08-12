@@ -21,10 +21,82 @@ export function MetricsScreen() {
         <Row label="Duplicate groups found" value={`${metrics.duplicateGroupsFound}`} />
         <Row label="Duplicate items found" value={`${metrics.duplicateItemsFound}`} />
         <Row label="Blurry photos flagged" value={`${metrics.blurryItemsFound}`} />
-        <Row label="Failed to analyze" value={`${metrics.hashFailureCount}`} />
-        <Row label="Reused from cache" value={`${metrics.cacheHitCount}`} />
         <Row label="Dedupe rate" value={`${metrics.dedupeRatePercent.toFixed(1)}% of items were duplicates`} />
       </SectionCard>
+
+      <SectionCard title="Indexing outcomes">
+        <Row label="Discovered" value={`${metrics.itemsDiscovered}`} />
+        <Row label="Indexed" value={`${metrics.itemsIndexed}`} />
+        <Row label="Skipped" value={`${metrics.itemsSkipped}`} />
+        <Row label="Failed" value={`${metrics.itemsFailed}`} />
+        <Row
+          label="Reused from cache"
+          value={`${metrics.cacheHitCount} (${metrics.cacheHitRatePercent.toFixed(1)}%)`}
+        />
+        {metrics.failureSamples.length > 0 && (
+          <View style={styles.failureList}>
+            <Text style={styles.failureHeading}>Why items were skipped/failed</Text>
+            {metrics.failureSamples.slice(0, 8).map((f, i) => (
+              <Text key={`${f.filename}-${i}`} style={styles.failureLine} numberOfLines={2}>
+                {f.filename} — {f.outcome}: {f.reason}
+              </Text>
+            ))}
+            {metrics.failureSamples.length > 8 && (
+              <Text style={styles.failureLine}>…and {metrics.failureSamples.length - 8} more</Text>
+            )}
+          </View>
+        )}
+      </SectionCard>
+
+      {metrics.aiStatus !== 'idle' && (
+        <SectionCard title="On-device AI (separate from baseline)">
+          <Text style={styles.stageNote}>
+            AI runs after the scan completes and is excluded from the indexing
+            timings above, so baseline and baseline+AI stay comparable.
+          </Text>
+          <Row label="Status" value={metrics.aiStatus} />
+          {metrics.aiModelVariant && <Row label="Model" value={metrics.aiModelVariant} />}
+          {metrics.aiUnavailableReason && (
+            <Row label="Reason" value={metrics.aiUnavailableReason} />
+          )}
+          <Row label="Candidates considered" value={`${metrics.aiCandidatesConsidered}`} />
+          <Row label="Candidates processed" value={`${metrics.aiCandidatesProcessed}`} />
+          <Row
+            label="Library coverage"
+            value={`${metrics.aiCoveragePercent.toFixed(1)}% of ${metrics.itemsDiscovered}`}
+          />
+          <Row label="Embeddings reused (cache)" value={`${metrics.aiCacheHits}`} />
+          <Row label="Inferences run" value={`${metrics.aiInferenceCount}`} />
+          <Row label="Failures" value={`${metrics.aiFailures}`} />
+          <Row label="Similar sets merged" value={`${metrics.aiMergesApplied}`} />
+          {metrics.aiCappedAt != null && (
+            <Row label="Capped at" value={`${metrics.aiCappedAt} candidates`} />
+          )}
+          <View style={styles.divider} />
+          <Row label="Total AI time" value={formatDurationMs(metrics.aiDurationMs)} bold />
+          <Row
+            label="AI throughput"
+            value={`${metrics.aiThroughputPerSecond.toFixed(1)} candidates/sec`}
+            bold
+          />
+        </SectionCard>
+      )}
+
+      {metrics.stageBreakdown().length > 0 && (
+        <SectionCard title="Stage breakdown (per-stage cost)">
+          <Text style={styles.stageNote}>
+            Time is summed across all {metrics.concurrency} workers, so stages total more than the
+            wall clock. % is share of total worker capacity — the biggest number is the bottleneck.
+          </Text>
+          {metrics.stageBreakdown().map((s) => (
+            <Row
+              key={s.name}
+              label={`${s.name} (n=${s.count})`}
+              value={`${formatDurationMs(s.totalMs)} · ${s.pctOfPool.toFixed(1)}% · ${s.avgMs.toFixed(1)}ms avg`}
+            />
+          ))}
+        </SectionCard>
+      )}
 
       <SectionCard title="Cleanup results">
         <Row label="Files deleted" value={`${metrics.filesDeleted}`} />
@@ -132,4 +204,31 @@ const styles = StyleSheet.create({
   },
   bold: { fontWeight: '700', color: theme.color.reclaim },
   divider: { height: 1, backgroundColor: theme.color.hairline, marginVertical: 8 },
+  stageNote: {
+    fontSize: 11,
+    lineHeight: 15,
+    color: theme.color.mist,
+    marginBottom: 8,
+  },
+  failureList: {
+    marginTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: theme.color.hairline,
+    paddingTop: 8,
+  },
+  failureHeading: {
+    fontFamily: theme.font.mono,
+    fontSize: 10,
+    letterSpacing: 1,
+    textTransform: 'uppercase',
+    color: theme.color.mist,
+    marginBottom: 6,
+  },
+  failureLine: {
+    fontFamily: theme.font.mono,
+    fontSize: 10,
+    lineHeight: 14,
+    color: theme.color.mist,
+    marginBottom: 2,
+  },
 });

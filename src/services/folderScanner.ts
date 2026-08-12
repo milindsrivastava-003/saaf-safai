@@ -83,6 +83,26 @@ interface ProcessResult {
   cacheHit: boolean;
 }
 
+/** Placeholder record for a file we could not hash, written to the cache so
+ * the next scan skips it instead of paying the same failing cost again. The
+ * modified time is part of the cache key, so replacing the file still earns
+ * it a fresh attempt. */
+function failedInfo(uri: string, size: number, modified: Date, type: 'image' | 'video'): MediaInfo {
+  return {
+    id: uri,
+    filePath: uri,
+    type,
+    fileSizeBytes: size,
+    modified,
+    width: 0,
+    height: 0,
+    durationSeconds: 0,
+    dHash: null,
+    blurScore: null,
+    meanLuminance: null,
+  };
+}
+
 /** Turns one file URI into a MediaInfo entry (or null if it should be
  * dropped). Checks the on-disk hash cache first; on a miss, images are
  * resized to a thumbnail and videos have a keyframe extracted (both via
@@ -101,7 +121,12 @@ async function processFile(uri: string): Promise<ProcessResult> {
   if (!isVideo && !isImage) return { info: null, hashFailed: false, cacheHit: false };
 
   const cached = await getCached(uri, modifiedMs, uri);
-  if (cached) return { info: cached, hashFailed: false, cacheHit: true };
+  if (cached) {
+    // A cached failure counts as a hit: the previous scan already paid to
+    // find out this file can't be hashed, and the modified time hasn't
+    // changed. Re-attempting it every scan is what kept warm scans slow.
+    return { info: cached.info, hashFailed: cached.failed, cacheHit: true };
+  }
 
   if (isVideo) {
     // No lightweight way to read video resolution via SAF; keyframe hash
@@ -162,6 +187,7 @@ async function processFile(uri: string): Promise<ProcessResult> {
     const analysis = await decodeAndAnalyze(resized.uri);
     if (!analysis) {
       console.warn(`[folderScanner] dropping ${uri} — could not be hashed, see [hashing] warnings above`);
+      await putCached(failedInfo(uri, info.size ?? 0, modified, 'image'), true, 'decode produced no hash');
       return { info: null, hashFailed: true, cacheHit: false };
     }
 
@@ -184,6 +210,11 @@ async function processFile(uri: string): Promise<ProcessResult> {
     return { info: imageInfo, hashFailed: false, cacheHit: false };
   } catch (err) {
     console.error(`[folderScanner] processing failed for ${uri}:`, err);
+    await putCached(
+      failedInfo(uri, info.size ?? 0, modified, 'image'),
+      true,
+      err instanceof Error ? err.message : String(err),
+    );
     return { info: null, hashFailed: true, cacheHit: false };
   } finally {
     if (resizedUri) await FileSystem.deleteAsync(resizedUri, { idempotent: true }).catch(() => {});
